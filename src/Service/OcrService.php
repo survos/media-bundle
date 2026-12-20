@@ -120,7 +120,7 @@ final class OcrService
 
         return $this->httpClient->request('POST', $host.'/v1/images/analyze', [
             'headers' => $form->getPreparedHeaders()->toArray(),
-            'body' => $form->bodyToIterable(),
+            'body' => $form->bodyToString(),
             'timeout' => $this->httpTimeoutSeconds,
             'auth_bearer' => $this->token,
         ]);
