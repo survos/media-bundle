@@ -10,40 +10,24 @@ use Symfony\Component\Mime\Part\DataPart;
 use Symfony\Component\Mime\Part\Multipart\FormDataPart;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
-/**
- * Calls the ai-tools analysis service (ex-edge) to OCR an image and return
- * richer analysis at the same time (document/photo/text-type flags).
- *
- * Three input modes, in order of preference:
- *   1. shared-volume FILENAME — zero upload; ai-tools reads from its
- *      SCANSTATION_SHARED_IMAGE_DIR. Use this when ssai + ai-tools mount the
- *      same storage (local dev, deployed with shared NFS/volume).
- *   2. REMOTE URL — ai-tools fetches the image itself. One hop. Best for
- *      bulk imports (IIIF, S3, institution URLs) — never downloads to the
- *      client.
- *   3. LOCAL FILE multipart UPLOAD — fallback when neither a shared volume
- *      nor a public URL is available.
- *
- * Configuration:
- *   AI_TOOLS_HOST — base URL, e.g. http://127.0.0.1:8884 or
- *                   https://ai-tools.survos.com (no trailing slash)
- */
+/** Ask image-server for image classification and hosted OCR in a single request. */
 final class OcrService
 {
     public function __construct(
         private readonly HttpClientInterface $httpClient,
         private readonly LoggerInterface $logger,
-        #[Autowire('%env(default::AI_TOOLS_HOST)%')] private readonly ?string $aiToolsHost = null,
-        private readonly int $httpTimeoutSeconds = 120,
+        #[Autowire('%env(default::IMAGE_SERVER_URL)%')] private readonly ?string $imageServerUrl = null,
+        private readonly int $httpTimeoutSeconds = 330,
+        #[Autowire('%env(default::IMAGE_SERVER_API_TOKEN)%')] private readonly ?string $token = null,
     ) {
     }
 
     /**
-     * Run ai-tools analysis with OCR. Exactly one of $filename, $url, $localFile must be set.
+     * Run image-server analysis with OCR. Exactly one of $filename, $url, $localFile must be set.
      *
      * @return array{
-     *     text: ?string,             # Tesseract-extracted text (trimmed), or null
-     *     analysis: array<string,mixed>,  # full /analyze/type response for richer flags
+     *     text: ?string,             # Rusto-extracted text (trimmed), or null
+     *     analysis: array<string,mixed>,  # full /v1/images/analyze response for richer flags
      *     durationMs: int,           # wall-clock of the HTTP call
      *     error: ?string             # human-readable reason when text === null
      * }
@@ -56,9 +40,9 @@ final class OcrService
     ): array {
         $start = microtime(true);
 
-        $host = rtrim((string) $this->aiToolsHost, '/');
-        if ('' === $host) {
-            return $this->failure('AI_TOOLS_HOST not configured', $start);
+        $host = rtrim((string) $this->imageServerUrl, '/');
+        if ('' === $host || !$this->token) {
+            return $this->failure('Configure IMAGE_SERVER_URL and IMAGE_SERVER_API_TOKEN', $start);
         }
 
         $provided = array_filter([$filename, $url, $localFile], static fn ($v) => null !== $v && '' !== $v);
@@ -99,7 +83,7 @@ final class OcrService
                 'text' => $text,
                 'analysis' => $body,
                 'durationMs' => $this->elapsed($start),
-                'error' => null,
+                'error' => ($body['ocr']['performed'] ?? false) ? null : ($body['ocr']['reason'] ?? 'OCR unavailable'),
             ];
         } catch (\Throwable $e) {
             $this->logger->warning('OcrService: {err}', ['err' => $e->getMessage()]);
@@ -111,9 +95,10 @@ final class OcrService
     /** @param array<string,mixed> $payload */
     private function postJson(string $host, array $payload): object
     {
-        return $this->httpClient->request('POST', $host.'/analyze/type', [
+        return $this->httpClient->request('POST', $host.'/v1/images/analyze', [
             'json' => array_filter($payload, static fn ($v) => null !== $v && '' !== $v),
             'timeout' => $this->httpTimeoutSeconds,
+            'auth_bearer' => $this->token,
         ]);
     }
 
@@ -133,10 +118,11 @@ final class OcrService
             'lang' => $lang,
         ]);
 
-        return $this->httpClient->request('POST', $host.'/analyze/upload', [
+        return $this->httpClient->request('POST', $host.'/v1/images/analyze', [
             'headers' => $form->getPreparedHeaders()->toArray(),
             'body' => $form->bodyToIterable(),
             'timeout' => $this->httpTimeoutSeconds,
+            'auth_bearer' => $this->token,
         ]);
     }
 
